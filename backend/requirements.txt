@@ -1,0 +1,7 @@
+flask
+joblib
+scikit-learn
+tensorflow
+requests
+validators
+python-dotenv

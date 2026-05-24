@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>QR Scam Detector</title>
+  <!-- html5-qrcode v2.3.9 -->
+  <script src="https://unpkg.com/html5-qrcode@2.3.9/minified/html5-qrcode.min.js"></script>
+  <style>
+    :root { --green:#1a7f37; --orange:#b26a00; --red:#c62828; --gray:#555; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 36px; text-align: center; }
+    .row { display:flex; gap:8px; justify-content:center; align-items:center; flex-wrap:wrap; }
+    #reader, #file-reader { width: 360px; max-width: 92vw; margin: 12px auto; }
+    #file-reader { display:none; }
+    input, select, button { padding:10px; font-size:16px; border-radius:8px; border:1px solid #ddd; }
+    input[type="text"] { width: 520px; max-width: 92vw; }
+    button { cursor:pointer; }
+    #result { margin-top: 16px; font-size: 1rem; min-height: 2.5em; }
+    .badge { display:inline-block; padding:6px 10px; border-radius:8px; color:#fff; font-weight:600; }
+    .safe { background:var(--green); }
+    .suspicious { background:var(--orange); }
+    .danger { background:var(--red); }
+    .muted { color:var(--gray); }
+    ul { list-style:disc; text-align:left; max-width:720px; margin:8px auto 0; }
+    .small { font-size:.9rem; }
+    .meta { margin-top:6px; }
+  </style>
+</head>
+<body>
+  <h1>QR Code Scam Detector</h1>
+
+  <!-- Camera controls -->
+  <div class="row" style="margin-bottom:8px;">
+    <select id="cameraSelect" aria-label="Camera"></select>
+    <button id="startBtn">Start camera</button>
+    <button id="stopBtn" disabled>Stop camera</button>
+    <input id="fileInput" type="file" accept="image/*" />
+    <button id="scanFileBtn">Scan from image</button>
+  </div>
+
+  <!-- Live scanner + file preview boxes -->
+  <div id="reader"></div>
+  <div id="file-reader"></div>
+
+  <!-- Manual input -->
+  <div class="row">
+    <input id="contentInput" type="text" placeholder="Scan, upload, or paste URL / UPI (upi://pay?... or https://...)" />
+    <button id="analyzeBtn">Analyze</button>
+  </div>
+
+  <div class="small muted">
+    On PC: allow camera access. If no webcam, upload a clear, upright QR with “Scan from image”.
+  </div>
+
+  <div id="result" class="muted">Waiting for input…</div>
+
+  <script>
+    // Elements
+    const readerEl = document.getElementById("reader");
+    const fileReaderEl = document.getElementById("file-reader");
+    const cameraSelect = document.getElementById("cameraSelect");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const fileInput = document.getElementById("fileInput");
+    const scanFileBtn = document.getElementById("scanFileBtn");
+    const inputEl = document.getElementById("contentInput");
+    const analyzeBtn = document.getElementById("analyzeBtn");
+    const resultDiv = document.getElementById("result");
+
+    let liveScanner = null;
+    let scanning = false;
+    let lastDecodedAt = 0;
+
+    // ---------- Camera ----------
+    async function populateCameras() {
+      try {
+        const devices = await Html5Qrcode.getCameras();
+        cameraSelect.innerHTML = "";
+        if (!devices || !devices.length) {
+          cameraSelect.innerHTML = `<option>Camera access denied/unavailable</option>`;
+          startBtn.disabled = true;
+          readerEl.innerHTML = '<div class="muted small">No webcam? Use "Scan from image".</div>';
+          return;
+        }
+        devices.forEach((d, i) => {
+          const opt = document.createElement("option");
+          opt.value = d.id;
+          opt.textContent = d.label || `Camera ${i+1}`;
+          cameraSelect.appendChild(opt);
+        });
+        startBtn.disabled = false;
+      } catch {
+        cameraSelect.innerHTML = `<option>Camera access denied/unavailable</option>`;
+        startBtn.disabled = true;
+        readerEl.innerHTML = '<div class="muted small">Camera blocked. Use "Scan from image".</div>';
+      }
+    }
+
+    async function startCamera() {
+      if (scanning) return;
+      const camId = cameraSelect.value;
+      if (!camId || camId.includes("denied")) return;
+
+      // show live box, hide file box
+      fileReaderEl.style.display = "none";
+      readerEl.style.display = "block";
+
+      liveScanner = new Html5Qrcode("reader");
+      try {
+        await liveScanner.start(
+          camId,
+          { fps: 10, qrbox: 300 },
+          onLiveScanSuccess,
+          () => {}
+        );
+        scanning = true;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        resultDiv.classList.add("muted");
+        resultDiv.textContent = "Camera running… point at a QR code.";
+      } catch {
+        resultDiv.innerHTML = `<span class="badge danger">Error</span> <span class="small">Could not start camera.</span>`;
+      }
+    }
+
+    async function stopCamera() {
+      if (!liveScanner || !scanning) return;
+      try { await liveScanner.stop(); liveScanner.clear(); } catch {}
+      scanning = false;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      if (!inputEl.value) resultDiv.innerHTML = `<span class="muted">Camera stopped.</span>`;
+    }
+
+    function onLiveScanSuccess(decodedText) {
+      const now = Date.now();
+      inputEl.value = decodedText || "";
+      stopCamera();
+      if (now - lastDecodedAt > 1200) { lastDecodedAt = now; analyze(); }
+    }
+
+    // ---------- Image scan helpers ----------
+    // Downscale big images so scanning never hangs (max dimension ~1200px)
+    function downscaleImage(file, maxDim = 1200) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          let { width, height } = img;
+          const scale = Math.min(1, maxDim / Math.max(width, height));
+          const nw = Math.max(1, Math.round(width * scale));
+          const nh = Math.max(1, Math.round(height * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = nw; canvas.height = nh;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, nw, nh);
+          canvas.toBlob(blob => {
+            if (!blob) return reject(new Error("downscale-failed"));
+            resolve(new File([blob], file.name, { type: blob.type }));
+          }, "image/png", 0.92);
+        };
+        img.onerror = reject;
+        const url = URL.createObjectURL(file);
+        img.src = url;
+      });
+    }
+
+    // Race scan with a timeout so it never sticks on "Reading image…"
+    function withTimeout(promise, ms, onTimeoutMsg = "scan-timeout") {
+      let timer;
+      const timeout = new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error(onTimeoutMsg)), ms);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    async function scanFromImage() {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) {
+        resultDiv.innerHTML = '<span class="muted">Choose an image file with a QR code.</span>';
+        return;
+      }
+
+      // Disable controls during scan
+      scanFileBtn.disabled = true; fileInput.disabled = true;
+
+      // Stop camera to avoid element conflicts
+      await stopCamera();
+
+      // Show preview area
+      readerEl.style.display = "none";
+      fileReaderEl.style.display = "block";
+      resultDiv.textContent = "Reading image...";
+
+      const scanner = new Html5Qrcode("file-reader");
+      try {
+        // Downscale first (prevents hangs), then scan with a timeout
+        const smallFile = await downscaleImage(file, 1200);
+        const decoded = await withTimeout(scanner.scanFile(smallFile, true), 6000, "Couldn’t decode QR (timeout)");
+        inputEl.value = decoded || "";
+
+        // Analyze immediately (don’t wait for clear)
+        await analyze();
+
+      } catch (e) {
+        console.error(e);
+        resultDiv.innerHTML = `<span class="badge danger">Couldn’t read QR</span>
+          <div class="small">Try a sharper, higher-contrast image, crop to the QR, keep it upright (no rotation), and avoid glare.</div>`;
+      } finally {
+        try { await scanner.clear(); } catch {}
+        fileReaderEl.style.display = "none";
+        readerEl.style.display = "block";
+        scanFileBtn.disabled = false; fileInput.disabled = false;
+      }
+    }
+
+    // ---------- Analyze ----------
+    function esc(text) {
+      const div = document.createElement("div");
+      div.textContent = String(text ?? "");
+      return div.innerHTML;
+    }
+    function labelClass(label) {
+      switch (label) {
+        case "Dangerous": return "danger";
+        case "Suspicious": return "suspicious";
+        default: return "safe";
+      }
+    }
+
+    async function analyze() {
+      const content = inputEl.value.trim();
+      if (!content) {
+        resultDiv.innerHTML = '<span class="muted">Please enter something to analyze.</span>';
+        return;
+      }
+      analyzeBtn.disabled = true;
+      resultDiv.textContent = "Analyzing…";
+
+      try {
+        const res = await fetch("/analyze", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const label = data.label || "Safe";
+        const score = typeof data.score === "number" ? data.score.toFixed(3) : "—";
+        const type  = data.type  || "other";
+        const reasons = Array.isArray(data.reasons) ? data.reasons : [];
+        const items = reasons.length
+          ? `<ul>${reasons.map(r => `<li>${esc(r)}</li>`).join("")}</ul>`
+          : `<div class="muted small">No specific reasons provided.</div>`;
+
+        resultDiv.classList.remove("muted");
+        resultDiv.innerHTML = `
+          <div class="badge ${labelClass(label)}">${esc(label)}</div>
+          <div class="meta">Score: <strong>${esc(score)}</strong> &middot; Type: <strong>${esc(type)}</strong></div>
+          <div style="margin-top:8px; word-break:break-all;">
+            <div class="small muted">Analyzed content:</div>
+            <div>${esc(content)}</div>
+          </div>
+          <div style="margin-top:12px; text-align:left; max-width:720px; margin-inline:auto;">
+            <div class="small"><strong>Reasons</strong></div>
+            ${items}
+          </div>
+        `;
+      } catch (e) {
+        console.error(e);
+        resultDiv.innerHTML = `<span class="badge danger">Error</span>
+          <div class="small">Could not contact server. Is the Flask app running on the same host?</div>`;
+      } finally {
+        analyzeBtn.disabled = false;
+      }
+    }
+
+    // ---------- Events & init ----------
+    startBtn.addEventListener("click", startCamera);
+    stopBtn.addEventListener("click", stopCamera);
+    scanFileBtn.addEventListener("click", scanFromImage);
+    fileInput.addEventListener("change", scanFromImage);
+    analyzeBtn.addEventListener("click", analyze);
+    inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") analyze(); });
+
+    populateCameras();
+  </script>
+</body>
+</html>
